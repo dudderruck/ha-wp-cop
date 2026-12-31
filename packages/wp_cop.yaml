@@ -128,6 +128,8 @@ template:
         attributes:
           heat_kWh: "{{ states('sensor.wp_heat_day') }}"
           electricity_kWh: "{{ states('sensor.wp_el_day') }}"
+          denominator_source: "integration sensor.wp_el_source_kwh (always live)"
+          crosscheck_counter_day: "{{ states('sensor.wp_el_counter_day') }}"
 
       - name: "WP COP hour"
         unique_id: wp_cop_hour_v4
@@ -140,6 +142,8 @@ template:
         attributes:
           heat_kWh: "{{ states('sensor.wp_heat_hour') }}"
           electricity_kWh: "{{ states('sensor.wp_el_hour') }}"
+          denominator_source: "integration sensor.wp_el_source_kwh (always live)"
+          crosscheck_counter_hour: "{{ states('sensor.wp_el_counter_hour') }}"
 
 sensor:
   # 6. Integration kW -> kWh.
@@ -162,9 +166,21 @@ sensor:
     source: sensor.wp_el_source_kw
     max_sub_interval: "00:00:30"
 
-# 7. Cycles: reset to 0 daily (midnight) and hourly (:00). Both denominators run
-#    through the same utility_meter, so the COP formula does not change when 3124
-#    disappears.
+# 7. Cycles: reset to 0 daily (midnight) and hourly (:00).
+#
+#    DENOMINATOR = the integrated power (sensor.wp_el_source_kwh), NOT the controller
+#    counter 3124. Measured live: after a restart the counter changed value zero times
+#    in the next hour. It counts in whole kWh steps (about one step per 1.5 h at
+#    0.7 kW) and BSB-LAN publishes only on change. A utility_meter recomputes only when
+#    its source state changes or at a cycle boundary, so the daily meter stayed
+#    'unknown' (created once, never recomputed) and the hourly meter stayed 0 after the
+#    :00 reset. A frozen denominator makes both period COPs 'unknown' forever while the
+#    heat side keeps running (heat hour 1.46 kWh against a denominator of 0).
+#    An integration sensor changes every 30 s thanks to max_sub_interval, so cycles over
+#    it do advance.
+#    wp_el_counter_day/_hour stay on 3124 as a cross-check. Between two counter ticks
+#    they are supposed to read 0 or unknown; that is the proof that the counter cannot
+#    carry an hourly COP.
 utility_meter:
   wp_heat_day:
     source: sensor.wp_heat_kwh
@@ -173,8 +189,14 @@ utility_meter:
     source: sensor.wp_heat_kwh
     cycle: hourly
   wp_el_day:
-    source: sensor.wp_el_heating_kwh
+    source: sensor.wp_el_source_kwh
     cycle: daily
   wp_el_hour:
+    source: sensor.wp_el_source_kwh
+    cycle: hourly
+  wp_el_counter_day:
+    source: sensor.wp_el_heating_kwh
+    cycle: daily
+  wp_el_counter_hour:
     source: sensor.wp_el_heating_kwh
     cycle: hourly

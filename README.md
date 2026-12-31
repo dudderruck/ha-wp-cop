@@ -121,6 +121,17 @@ Do these three checks once; they caught real errors during development.
 - **MQTT publishes on change only.** BSB-LAN pushes a parameter when its value changes,
   not on a clock. If the value is stable, HA's `last_updated` freezes and the COP looks
   alive but is stale. Set a publish interval for the parameters you use.
+- **A `utility_meter` over a change-only source freezes.** This is what made both
+  period COPs sit on `unknown` for an hour while everything looked healthy. Measured
+  live: the controller energy counter (3124) changed value **zero times** in the hour
+  after a restart — it steps in whole kWh (one step per ~1.5 h at 0.7 kW) and only
+  publishes on change. A `utility_meter` recomputes only when its source state changes
+  or at a cycle boundary, so the daily meter stayed `unknown` (created once, never
+  recomputed) and the hourly meter stayed `0` after the `:00` reset, while the heat side
+  ran normally (1.46 kWh in that hour). Heat ÷ 0 is not a math error, it is `unknown`.
+  The denominator is therefore the **integrated** power sensor, which advances every
+  30 s; the counter-based meters remain as `wp_el_counter_*` cross-checks and are
+  expected to read 0 or `unknown` between two ticks of the counter.
 - **`round_digits` is not a valid option** on the `integration` platform in the HA
   version used here; the package loads without it.
 - **Pump run-on.** Gating on condenser pump RPM (8407) instead of compressor status
