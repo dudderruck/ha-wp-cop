@@ -93,11 +93,11 @@ template:
         unit_of_measurement: " "     # dimensionless; a space is the workaround for statistics
         icon: mdi:heat-pump
         state: >
-          {% set Pp = states('sensor.wp_heatflow_kw') | float(0) %}
+          {% set Pp = states('sensor.wp_heat_flow_kw') | float(0) %}
           {% set Pc = states('sensor.wp_el_source_kw') | float(0) %}
           {% if Pp > 0 and Pc > 0.3 %}{{ (Pp / Pc) | round(2) }}{% else %}{{ none }}{% endif %}
         attributes:
-          Pp_kW: "{{ states('sensor.wp_heatflow_kw') }}"
+          Pp_kW: "{{ states('sensor.wp_heat_flow_kw') }}"
           Pc_kW: "{{ states('sensor.wp_el_source_kw') }}"
           Q_v_L_min: "16.1"
 
@@ -157,7 +157,7 @@ sensor:
   - platform: integration
     name: "WP heat kWh"
     unique_id: wp_heat_kwh_v3
-    source: sensor.wp_heatflow_kw
+    source: sensor.wp_heat_flow_kw
     max_sub_interval: "00:00:30"
 
   - platform: integration
