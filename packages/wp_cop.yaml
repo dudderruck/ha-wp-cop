@@ -1,0 +1,180 @@
+# Package: heat pump COP, two calculation methods side by side.
+#
+# BESPOKE SOFTWARE. Read README.md first. The flow assumption (16.1 L/min) and the
+# parameter numbers are specific to one installation; on yours they are wrong until
+# you change them.
+#
+# One-time requirement in configuration.yaml:
+#
+#   homeassistant:
+#     packages: !include_dir_named packages
+#
+# File: packages/wp_cop.yaml
+#
+# ---------------------------------------------------------------------------
+# PARAMETERS USED (BSB-LAN / Regoquest numbers, look yours up with scripts/bsb_probe.py)
+#   8412  flow temperature heat pump          -> temperature, K
+#   8410  return temperature heat pump        -> temperature, K
+#   8425  condensor temperature difference    -> dT computed by the controller itself
+#   8400  compressor 1 status                 -> binary, gates the calculation
+#   8407  condenser pump RPM                  -> fallback gate (pump run-on included!)
+#   3124  energy consumption heating 1        -> kWh counter, denominator if present
+#   8820  domestic hot water pump status      -> blocks the DHW fill phase
+#
+# Entity IDs of these parameters follow the BSB-LAN MQTT pattern
+#   sensor.bsb_lan_<device>_<group>_<number>_<name>
+# but the group differs per parameter (3124 lives under "00_21_energie_meter", not
+# "00_36_diagnose_opwekker"). This package therefore looks parameters up BY NUMBER
+# (selectattr + search) instead of hardcoding IDs. That is the part that survives
+# moving to another heat pump; the numbers themselves do not.
+#
+# Fallbacks stay in place: no 8425 -> dT = 8412 - 8410; no 8400 -> gate on pump RPM
+# 8407 (pump run-on then counts, COP reads too low); no 3124 -> denominator from the
+# integrated DSMR power. Every sensor reports in its attributes which source it uses.
+#
+# FIXED ASSUMPTION: 7 groups x 2.3 L/min = 16.1 L/min, read off by hand. There is no
+# heat meter and no flow sensor on the controller (3110 ---, 3121 0 kWh, 3097 ---,
+# 8460 ---). Without a real heat meter this COP is a MODEL, not a measurement.
+
+template:
+  - sensor:
+      # --- 1. heat flow into the house, in kW --------------------------------
+      - name: "WP heat flow kW"
+        unique_id: wp_heatflow_kw_v3
+        unit_of_measurement: "kW"
+        device_class: power
+        state_class: measurement
+        state: >
+          {% set a = states('sensor.bsb_lan_00_36_diagnose_opwekker_8412_aanvoertemperatuur_warmtepomp') | float(0) %}
+          {% set r = states('sensor.bsb_lan_00_36_diagnose_opwekker_8410_retourtemperatuur_warmtepomp') | float(0) %}
+          {% set e = states.sensor | selectattr('entity_id','search','8425') | list %}
+          {% set dT = (e[0].state.split(' ')[0] | float(0)) if e | length else (a - r) %}
+          {% set pump = states('sensor.bsb_lan_00_36_diagnose_opwekker_8407_toerental_condenser_pomp') | float(0) %}
+          {% set c = ((states.binary_sensor | selectattr('entity_id','search','8400') | list)
+                      + (states.sensor | selectattr('entity_id','search','8400') | list)) %}
+          {% set comp = (c[0].state in ['on','On','ON','1','True','1 - On']) if c | length else (pump > 0) %}
+          {% set tap = states('binary_sensor.bsb_lan_00_37_diagnose_verbruiker_8820_toestand_tapwaterpomp') %}
+          {% if comp and tap == 'off' and dT > 0.5 %}
+            {{ (16.1 / 60 / 1000 * 998 * 4.190 * dT) | round(1) }}
+          {% else %}
+            0
+          {% endif %}
+        attributes:
+          dT_K: >
+            {% set e = states.sensor | selectattr('entity_id','search','8425') | list %}
+            {% set a = states('sensor.bsb_lan_00_36_diagnose_opwekker_8412_aanvoertemperatuur_warmtepomp') | float(0) %}
+            {% set r = states('sensor.bsb_lan_00_36_diagnose_opwekker_8410_retourtemperatuur_warmtepomp') | float(0) %}
+            {{ (e[0].state.split(' ')[0] | float(0)) if e | length else (a - r) | round(1) }}
+          dT_source: >
+            {% set e = states.sensor | selectattr('entity_id','search','8425') | list %}
+            {{ e[0].entity_id if e | length else '8412 - 8410 (fallback)' }}
+          compressor_source: >
+            {% set e = ((states.binary_sensor | selectattr('entity_id','search','8400') | list)
+                        + (states.sensor | selectattr('entity_id','search','8400') | list)) %}
+            {{ e[0].entity_id if e | length else 'RPM 8407 (fallback, pump run-on counts)' }}
+          dhw_pump_state: "{{ states('binary_sensor.bsb_lan_00_37_diagnose_verbruiker_8820_toestand_tapwaterpomp') }}"
+
+      # --- 2. electrical power of the heat pump, DSMR phase 3 (kW) -----------
+      #      Only equals the heat pump's power when the HP really is on its own
+      #      group/phase. Otherwise this is group consumption, not HP consumption.
+      - name: "WP EL source kW"
+        unique_id: wp_el_source_kw_v4
+        unit_of_measurement: "kW"
+        device_class: power
+        state_class: measurement
+        state: >
+          {% set pump = states('sensor.bsb_lan_00_36_diagnose_opwekker_8407_toerental_condenser_pomp') | float(0) %}
+          {% set Pc = states('sensor.dsmr_reader_for_esphome_dsmr_reader_power_delivered_l3') | float(0) %}
+          {% if pump > 0 and Pc > 0 %}{{ Pc | round(1) }}{% else %}0{% endif %}
+
+      # --- 3. instantaneous COP (kW / kW): rough second opinion --------------
+      - name: "WP COP now"
+        unique_id: wp_cop_now_v4
+        unit_of_measurement: " "     # dimensionless; a space is the workaround for statistics
+        icon: mdi:heat-pump
+        state: >
+          {% set Pp = states('sensor.wp_heatflow_kw') | float(0) %}
+          {% set Pc = states('sensor.wp_el_source_kw') | float(0) %}
+          {% if Pp > 0 and Pc > 0.3 %}{{ (Pp / Pc) | round(2) }}{% else %}{{ none }}{% endif %}
+        attributes:
+          Pp_kW: "{{ states('sensor.wp_heatflow_kw') }}"
+          Pc_kW: "{{ states('sensor.wp_el_source_kw') }}"
+          Q_v_L_min: "16.1"
+
+      # --- 4. denominator energy: the controller's own counter (3124), else the
+      #      integrated DSMR power. A unit inside the state string is cut off first.
+      - name: "WP EL heating kWh"
+        unique_id: wp_el_heating_kwh_v3
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+        state: >
+          {% set e = states.sensor | selectattr('entity_id','search','3124') | list %}
+          {{ e[0].state.split(' ')[0] | float(0) if e | length else (states('sensor.wp_el_source_kwh') | float(0)) }}
+        attributes:
+          denominator_source: >
+            {% set e = states.sensor | selectattr('entity_id','search','3124') | list %}
+            {{ e[0].entity_id if e | length else 'sensor.wp_el_source_kwh (integrated DSMR)' }}
+
+      # --- 5. the two period COPs -------------------------------------------
+      - name: "WP COP day"
+        unique_id: wp_cop_day_v4
+        unit_of_measurement: " "
+        icon: mdi:heat-pump
+        state: >
+          {% set th = states('sensor.wp_heat_day') | float(0) %}
+          {% set el = states('sensor.wp_el_day') | float(0) %}
+          {% if el > 0.2 and th > 0 %}{{ (th / el) | round(2) }}{% else %}{{ none }}{% endif %}
+        attributes:
+          heat_kWh: "{{ states('sensor.wp_heat_day') }}"
+          electricity_kWh: "{{ states('sensor.wp_el_day') }}"
+
+      - name: "WP COP hour"
+        unique_id: wp_cop_hour_v4
+        unit_of_measurement: " "
+        icon: mdi:heat-pump
+        state: >
+          {% set th = states('sensor.wp_heat_hour') | float(0) %}
+          {% set el = states('sensor.wp_el_hour') | float(0) %}
+          {% if el > 0.05 and th > 0 %}{{ (th / el) | round(2) }}{% else %}{{ none }}{% endif %}
+        attributes:
+          heat_kWh: "{{ states('sensor.wp_heat_hour') }}"
+          electricity_kWh: "{{ states('sensor.wp_el_hour') }}"
+
+sensor:
+  # 6. Integration kW -> kWh.
+  #    NO unit_prefix: the source is already in kW, so the integral is kWh by itself.
+  #    With `unit_prefix: k` HA multiplied the result by another 1000 and the sensor
+  #    reported the unit "kkWh" (measured live in /api/states). That would inflate the
+  #    day COP by a factor of 1000, because the denominator wp_el_day comes from the
+  #    real BSB counter.
+  #    max_sub_interval integrates even while the source is silent. round_digits is not
+  #    a valid option for this platform in the HA version used here.
+  - platform: integration
+    name: "WP heat kWh"
+    unique_id: wp_heat_kwh_v3
+    source: sensor.wp_heatflow_kw
+    max_sub_interval: "00:00:30"
+
+  - platform: integration
+    name: "WP EL source kWh"
+    unique_id: wp_el_source_kwh_v4
+    source: sensor.wp_el_source_kw
+    max_sub_interval: "00:00:30"
+
+# 7. Cycles: reset to 0 daily (midnight) and hourly (:00). Both denominators run
+#    through the same utility_meter, so the COP formula does not change when 3124
+#    disappears.
+utility_meter:
+  wp_heat_day:
+    source: sensor.wp_heat_kwh
+    cycle: daily
+  wp_heat_hour:
+    source: sensor.wp_heat_kwh
+    cycle: hourly
+  wp_el_day:
+    source: sensor.wp_el_heating_kwh
+    cycle: daily
+  wp_el_hour:
+    source: sensor.wp_el_heating_kwh
+    cycle: hourly
