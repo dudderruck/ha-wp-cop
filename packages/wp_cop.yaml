@@ -77,6 +77,13 @@ template:
       # --- 2. electrical power of the heat pump, DSMR phase 3 (kW) -----------
       #      Only equals the heat pump's power when the HP really is on its own
       #      group/phase. Otherwise this is group consumption, not HP consumption.
+      #      GATED WITH THE SAME CONDITION AS THE HEAT FLOW. Measured on 01-01: the DHW
+      #      pump turned on at 10:43:50, the heat side was forced to 0 by design, while
+      #      the electric side kept integrating at 2.5 kW. Over the night that cost
+      #      0.59 kWh of denominator against zero numerator: day COP 2.84 instead of the
+      #      heating-hours value 12.39/3.72 = 3.33, and the hour COP during DHW read
+      #      0.84. Teller and denominator must cover the same hours, so the gate is
+      #      shared: compressor gate open, DHW pump off, dT > 0.5 K.
       - name: "WP EL source kW"
         unique_id: wp_el_source_kw_v4
         unit_of_measurement: "kW"
@@ -84,8 +91,19 @@ template:
         state_class: measurement
         state: >
           {% set pump = states('sensor.bsb_lan_00_36_diagnose_opwekker_8407_toerental_condenser_pomp') | float(0) %}
+          {% set a = states('sensor.bsb_lan_00_36_diagnose_opwekker_8412_aanvoertemperatuur_warmtepomp') | float(0) %}
+          {% set r = states('sensor.bsb_lan_00_36_diagnose_opwekker_8410_retourtemperatuur_warmtepomp') | float(0) %}
+          {% set e = states.sensor | selectattr('entity_id','search','8425') | list %}
+          {% set dT = (e[0].state.split(' ')[0] | float(0)) if e | length else (a - r) %}
+          {% set c = ((states.binary_sensor | selectattr('entity_id','search','8400') | list)
+                      + (states.sensor | selectattr('entity_id','search','8400') | list)) %}
+          {% set comp = (c[0].state in ['on','On','ON','1','True','1 - On']) if c | length else (pump > 0) %}
+          {% set tap = states('binary_sensor.bsb_lan_00_37_diagnose_verbruiker_8820_toestand_tapwaterpomp') %}
           {% set Pc = states('sensor.dsmr_reader_for_esphome_dsmr_reader_power_delivered_l3') | float(0) %}
-          {% if pump > 0 and Pc > 0 %}{{ Pc | round(1) }}{% else %}0{% endif %}
+          {% if comp and tap == 'off' and dT > 0.5 and Pc > 0 %}{{ Pc | round(1) }}{% else %}0{% endif %}
+        attributes:
+          onbron_kWh: "{{ states('sensor.dsmr_reader_for_esphome_dsmr_reader_power_delivered_l3') }}"
+          dhw_pump_state: "{{ states('binary_sensor.bsb_lan_00_37_diagnose_verbruiker_8820_toestand_tapwaterpomp') }}"
 
       # --- 3. instantaneous COP (kW / kW): rough second opinion --------------
       - name: "WP COP now"
